@@ -1,0 +1,6 @@
+# zaza has zero mandatory third-party dependencies.
+# All scanning functionality uses only the Python standard library.
+#
+# Optional: install these for richer output / CI integration
+# colorama>=0.4.6        # Windows ANSI color support
+# rich>=13.0             # Prettier terminal output (future enhancement)
