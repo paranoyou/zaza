@@ -26,6 +26,7 @@ import argparse
 import concurrent.futures
 import gzip
 import re
+import socket
 import ssl
 import sys
 import threading
@@ -53,7 +54,9 @@ DEFAULT_HEADERS = {
     "Accept-Encoding": "identity",
     "Accept-Language": "en-US,en;q=0.9",
 }
-MAX_BYTES = 500_000   # read at most this much of each page (homepages are small)
+DEFAULT_MAX_BYTES = 50_000  # CMS fingerprints live in the <head>/early HTML,
+                            # so we never need to download the rest of the page.
+MAX_BYTES = DEFAULT_MAX_BYTES   # runtime value; overridable via --max-bytes
 
 
 # ── Detection signatures (matched against the homepage markup) ───────────────
@@ -111,12 +114,22 @@ _CONF_RANK = {"high": 3, "medium": 2, "low": 1, "": 0}
 
 
 # ── HTTP helpers ─────────────────────────────────────────────────────────────
-def _build_opener(insecure: bool) -> urllib.request.OpenerDirector:
+def build_opener(insecure: bool) -> urllib.request.OpenerDirector:
+    """Build one opener for the whole run. Sharing it across threads avoids
+    rebuilding the (expensive) SSL context on every single request."""
     ctx = ssl.create_default_context()
     if insecure:
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
     return urllib.request.build_opener(urllib.request.HTTPSHandler(context=ctx))
+
+
+def _is_timeout(exc: BaseException) -> bool:
+    if isinstance(exc, socket.timeout):
+        return True
+    if isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, socket.timeout):
+        return True
+    return "timed out" in str(exc).lower()
 
 
 def _decode(raw: bytes, headers) -> str:
@@ -191,25 +204,27 @@ def _scan_markup(body: str, headers) -> Tuple[List[str], List[str]]:
 
 def _probe(origin: str, opener: urllib.request.OpenerDirector, timeout: float
            ) -> Tuple[List[str], List[str]]:
+    # Fire every probe concurrently — they target one host, so the whole batch
+    # costs roughly a single round-trip instead of up to four in sequence.
+    tasks = [("wp", origin + path, rx) for path, rx in WORDPRESS_PROBES] + \
+            [("jo", origin + path, rx) for path, rx in JOOMLA_PROBES]
     wp: List[str] = []
-    for path, rx in WORDPRESS_PROBES:
-        r = _safe_open(origin + path, opener, timeout)
-        if r and r[0] == 200 and rx.search(r[2]):
-            wp.append(f"probe {path}")
-            break
     jo: List[str] = []
-    for path, rx in JOOMLA_PROBES:
-        r = _safe_open(origin + path, opener, timeout)
-        if r and r[0] == 200 and rx.search(r[2]):
-            jo.append(f"probe {path}")
-            break
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(tasks)) as pool:
+        futs = {pool.submit(_safe_open, url, opener, timeout): (fam, url, rx)
+                for fam, url, rx in tasks}
+        for fut in concurrent.futures.as_completed(futs):
+            fam, url, rx = futs[fut]
+            r = fut.result()
+            if r and r[0] == 200 and rx.search(r[2]):
+                (wp if fam == "wp" else jo).append(f"probe {urlsplit(url).path}")
     return wp, jo
 
 
-def detect(raw_url: str, timeout: float, do_probe: bool, insecure: bool) -> Result:
-    opener = _build_opener(insecure)
-
-    # Try each candidate scheme until one connects.
+def detect(raw_url: str, opener: urllib.request.OpenerDirector,
+           timeout: float, do_probe: bool) -> Result:
+    # Try each candidate scheme until one connects. A timeout on https means
+    # http would almost certainly time out too, so don't pay for it twice.
     fetched: Optional[Tuple[int, object, str, str]] = None
     last_err: Optional[str] = None
     for candidate in _candidate_urls(raw_url):
@@ -218,6 +233,8 @@ def detect(raw_url: str, timeout: float, do_probe: bool, insecure: bool) -> Resu
             break
         except Exception as e:  # noqa: BLE001 — report any failure verbatim
             last_err = f"{type(e).__name__}: {e}"
+            if _is_timeout(e):
+                break
 
     if fetched is None:
         return Result(url=raw_url, cms="error", error=last_err or "unreachable")
@@ -302,10 +319,12 @@ def main(argv: Optional[List[str]] = None) -> int:
                    help="Read targets from FILE (one per line)")
     p.add_argument("-o", "--output-dir", default=".", metavar="DIR",
                    help="Directory for the output text files (default: current dir)")
-    p.add_argument("-t", "--threads", type=int, default=10, metavar="N",
-                   help="Number of concurrent workers (default: 10)")
+    p.add_argument("-t", "--threads", type=int, default=30, metavar="N",
+                   help="Number of concurrent workers (default: 30)")
     p.add_argument("--timeout", type=float, default=10.0, metavar="SECONDS",
                    help="Per-request timeout in seconds (default: 10)")
+    p.add_argument("--max-bytes", type=int, default=DEFAULT_MAX_BYTES, metavar="N",
+                   help=f"Max bytes to read per page (default: {DEFAULT_MAX_BYTES})")
     p.add_argument("--no-probe", action="store_true",
                    help="Skip deep endpoint probing; rely on the homepage only")
     p.add_argument("--insecure", action="store_true",
@@ -313,6 +332,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("-q", "--quiet", action="store_true",
                    help="Suppress the per-site progress lines")
     args = p.parse_args(argv)
+
+    global MAX_BYTES
+    MAX_BYTES = args.max_bytes
 
     targets = _read_targets(args)
     if not targets:
@@ -360,10 +382,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"[*] Checking {len(targets)} site(s) with {args.threads} worker(s)…",
               file=sys.stderr)
 
+    opener = build_opener(args.insecure)
+
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.threads)) as pool:
             futures = [
-                pool.submit(detect, t, args.timeout, not args.no_probe, args.insecure)
+                pool.submit(detect, t, opener, args.timeout, not args.no_probe)
                 for t in targets
             ]
             for fut in concurrent.futures.as_completed(futures):
